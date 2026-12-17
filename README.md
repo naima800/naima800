@@ -1,2 +1,0 @@
-# TradinBot
-bot.py
