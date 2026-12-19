@@ -85,7 +85,7 @@ RYMA_AI_DECISION_CACHE_TTL = max(300, _int("RYMA_AI_DECISION_CACHE_TTL", 21600))
 RYMA_CVD_TRADES = max(100, min(1000, _int("RYMA_CVD_TRADES", 500)))
 MAINTENANCE = _e("MAINTENANCE", "0") == "1"
 BRAND = "💎 Ryma Crypto 💎"
-BOT_VERSION = "Ryma Crypto RC8.9.6-FIX4 · Telegram connection pool + 150-coin scan · live-forming-4H + Binance ban breaker + TradFi filter · internal scanner only · /capbt: mechanical approximation of CAP rules, net of costs, 182-day holdout · 2026-12-14"
+BOT_VERSION = "Ryma Crypto RC8.9.6-EXPORT15M (FIX4 + /export15m) · Telegram connection pool + 150-coin scan · live-forming-4H + Binance ban breaker + TradFi filter · internal scanner only · /capbt: mechanical approximation of CAP rules, net of costs, 182-day holdout · 2026-12-14"
 # PRINCIPLE: alerts & analysis only — never places exchange orders
 CYCLE_RADAR = 900
 WHALE_MIN_USD = 500000
@@ -8256,6 +8256,34 @@ async def post_shutdown(app):
     try: store.flush()
     except Exception as _ex: log.debug('ignored: %s', _ex)
 
+EXPORT15M_COINS=["BTC","ETH","SOL","XRP","DOGE","ADA","AVAX","LINK","LTC","BNB"]
+
+@admin_only
+async def cmd_export15m(update,ctx):
+    "/export15m [bars] — ADMIN ONLY, READ-ONLY: sends 15m futures candles as CSV files for the research test. Does not change trading or publishing."
+    try: bars=min(max(int(ctx.args[0]),200),20000) if ctx.args else 8000
+    except (ValueError,TypeError): bars=8000
+    chat=update.effective_chat.id
+    await update.message.reply_text(f"⏳ جاري تحميل شموع 15 دقيقة ({bars} شمعة) لـ {len(EXPORT15M_COINS)} عملات...")
+    ok=[]; fail=[]
+    for coin in EXPORT15M_COINS:
+        try:
+            sym=clean_symbol(coin)
+            rows,src=await asyncio.to_thread(v10_futures_history,sym,"15m",bars,None,None,False)
+            if not rows: raise NoData("no rows")
+            df=pd.DataFrame(rows,columns=["t","open","high","low","close","volume"]).drop_duplicates("t").sort_values("t")
+            buf=io.BytesIO(df.to_csv(index=False).encode("utf-8"))
+            buf.name=f"{coin}_15m.csv"
+            await ctx.bot.send_document(chat,document=buf,filename=buf.name,
+                caption=f"{coin} · {len(df)} شمعة · {src}",read_timeout=120,write_timeout=120,connect_timeout=30)
+            ok.append(f"{coin}:{len(df)}")
+        except Exception as ex:
+            fail.append(f"{coin}: {type(ex).__name__}: {str(ex)[:120]}")
+    msg="✅ تم: "+(" · ".join(ok) or "لا شي")
+    if fail: msg+="\n⚠️ فشل:\n"+"\n".join(fail)
+    await update.message.reply_text(msg[:3900])
+
+
 def main():
     if not BOT_TOKEN: raise SystemExit("BOT_TOKEN not set")
     store.start_flusher()
@@ -8264,7 +8292,7 @@ def main():
          .get_updates_request(HTTPXRequest(connection_pool_size=2,connect_timeout=20,read_timeout=60,write_timeout=40,pool_timeout=30))
          .post_init(post_init).post_shutdown(post_shutdown).build())
     handlers=[
-        ("version",cmd_version),("start",cmd_start),("help",cmd_help),("myid",cmd_myid),("vip",cmd_vip),
+        ("version",cmd_version),("export15m",cmd_export15m),("start",cmd_start),("help",cmd_help),("myid",cmd_myid),("vip",cmd_vip),
         ("menu",cmd_menu),("daily",cmd_daily),("cross",cmd_cross),("predict",cmd_predict),
         ("forcepost",cmd_forcepost),("clearsignals",cmd_clearsignals),("diag",cmd_diag),("source",cmd_source),
         ("smartcleanup",cmd_smartcleanup),("debug",cmd_debug),("health",cmd_health),("regime",cmd_regime),("smartmoney",cmd_smartmoney),("active",cmd_active),
