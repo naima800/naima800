@@ -85,7 +85,7 @@ RYMA_AI_DECISION_CACHE_TTL = max(300, _int("RYMA_AI_DECISION_CACHE_TTL", 21600))
 RYMA_CVD_TRADES = max(100, min(1000, _int("RYMA_CVD_TRADES", 500)))
 MAINTENANCE = _e("MAINTENANCE", "0") == "1"
 BRAND = "💎 Ryma Crypto 💎"
-BOT_VERSION = "Ryma Crypto RC8.9.6-FIX5 · +/context (سياق فقط) · Telegram connection pool + 150-coin scan · live-forming-4H + Binance ban breaker + TradFi filter · internal scanner only · /capbt: mechanical approximation of CAP rules, net of costs, 182-day holdout · 2026-12-14"
+BOT_VERSION = "Ryma Crypto RC8.9.6-FIX4 · Telegram connection pool + 150-coin scan · live-forming-4H + Binance ban breaker + TradFi filter · internal scanner only · /capbt: mechanical approximation of CAP rules, net of costs, 182-day holdout · 2026-12-14"
 # PRINCIPLE: alerts & analysis only — never places exchange orders
 CYCLE_RADAR = 900
 WHALE_MIN_USD = 500000
@@ -7220,51 +7220,6 @@ async def cmd_delist(update,ctx):
     except Exception as e: await wait.edit_text(f"⚠️ {str(e)[:150]}")
 
 @admin_only
-# ---- سياق فقط (لا يدخل في قرار النشر ولا يغيّر أي إشارة): شذوذ الحجم + التمويل + الفائدة المفتوحة ----
-def _context_metrics(sym):
-    out={"sym":sym}
-    try:
-        df=v10_futures_history(sym,"1h",bars=168)
-        if len(df)>=50:
-            base=df["volume"].iloc[-73:-1].astype(float)
-            med=float(base.median())
-            out["rvol"]=round(float(df["volume"].iloc[-1])/med,2) if med>0 else None
-        if len(df)>=26:
-            out["price_chg_24h"]=round(100*(float(df["close"].iloc[-1])/float(df["close"].iloc[-25])-1),2)
-    except Exception as e:
-        out["candle_err"]=str(e)[:80]
-    try:
-        ex=_ccxt_cls("okx")({"enableRateLimit":True,"timeout":10000})
-        fs=f"{sym}/USDT:USDT"
-        try:
-            fr=ex.fetch_funding_rate(fs)
-            out["funding_pct"]=round(100*float(fr.get("fundingRate") or 0),4)
-        except Exception as e: out["funding_err"]=str(e)[:60]
-        try:
-            oi=ex.fetch_open_interest(fs)
-            out["oi"]=float(oi.get("openInterestAmount") or oi.get("openInterest") or 0)
-        except Exception as e: out["oi_err"]=str(e)[:60]
-    except Exception as e:
-        out["ex_err"]=str(e)[:80]
-    return out
-
-@admin_only
-async def cmd_context(update,ctx):
-    if not ctx.args: await update.message.reply_text("مثال: /context BTC"); return
-    sym=clean_symbol(ctx.args[0])
-    m=await asyncio.to_thread(_context_metrics,sym)
-    def f(k,tpl):
-        v=m.get(k)
-        return tpl.format(v) if v is not None else "غير متاح"
-    lines=[f"🧭 سياق {sym}/USDT (للمعلومة فقط، لا يغيّر قرار النشر)",
-           f"• شذوذ الحجم (آخر ساعة مقابل 3 أيام): {f('rvol','×{}')}",
-           f"• تغيّر السعر 24 ساعة: {f('price_chg_24h','{}%')}",
-           f"• التمويل الحالي (OKX): {f('funding_pct','{}%')}",
-           f"• الفائدة المفتوحة (OI): {f('oi','{:,.0f}')}"]
-    errs=[m[k] for k in ("candle_err","funding_err","oi_err","ex_err") if m.get(k)]
-    if errs: lines.append("⚠️ بيانات ناقصة: "+" | ".join(errs))
-    await update.message.reply_text("\n".join(lines),link_preview_options=NO_PREVIEW)
-
 async def cmd_price(update,ctx):
     if not ctx.args: await update.message.reply_text("مثال: /price BTC"); return
     sym=clean_symbol(ctx.args[0]); prices=await asyncio.to_thread(all_prices,sym)
@@ -8314,7 +8269,7 @@ def main():
         ("forcepost",cmd_forcepost),("clearsignals",cmd_clearsignals),("diag",cmd_diag),("source",cmd_source),
         ("smartcleanup",cmd_smartcleanup),("debug",cmd_debug),("health",cmd_health),("regime",cmd_regime),("smartmoney",cmd_smartmoney),("active",cmd_active),
         ("post",cmd_post),("bt",cmd_bt),("bt2h",cmd_bt2h),("bt2hbatch",cmd_bt2hbatch),("mood",cmd_mood),("capbt",cmd_capbt),("backtest",cmd_bt),("btv10",cmd_bt),("btx",cmd_btx),("btcmp",cmd_btcmp),("perf",cmd_perf),("btopt",cmd_btopt),("v10set",cmd_v10set),("v10show",cmd_v10show),("bt50",cmd_bt50),
-        ("scan",cmd_scan),("short",cmd_short),("delist",cmd_delist),("price",cmd_price),("context",cmd_context),
+        ("scan",cmd_scan),("short",cmd_short),("delist",cmd_delist),("price",cmd_price),
         ("users",cmd_users),("testchannels",cmd_testchannels),("stats",cmd_stats),
         ("history",cmd_history),("dashboard",cmd_dashboard),
         ("addvip",cmd_addvip),("removevip",cmd_removevip),("viplist",cmd_viplist),
