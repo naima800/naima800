@@ -1,4 +1,4 @@
-import os, io, re, json, time, asyncio, logging, threading, functools, hashlib, copy
+import os, io, re, json, time, asyncio, logging, threading, functools, hashlib, copy, html
 import datetime as dt
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np, pandas as pd, requests, ccxt, matplotlib
@@ -85,7 +85,7 @@ RYMA_AI_DECISION_CACHE_TTL = max(300, _int("RYMA_AI_DECISION_CACHE_TTL", 21600))
 RYMA_CVD_TRADES = max(100, min(1000, _int("RYMA_CVD_TRADES", 500)))
 MAINTENANCE = _e("MAINTENANCE", "0") == "1"
 BRAND = "💎 Ryma Crypto 💎"
-BOT_VERSION = "Ryma Crypto RC8.9.6-EXPORT15M (FIX4 + /export15m) · Telegram connection pool + 150-coin scan · live-forming-4H + Binance ban breaker + TradFi filter · internal scanner only · /capbt: mechanical approximation of CAP rules, net of costs, 182-day holdout · 2026-12-14"
+BOT_VERSION = "Ryma Crypto RC8.9.6-FIX5 + ADMIN SHORT HUNTER · +/context (سياق فقط) · Telegram connection pool + 150-coin scan · live-forming-4H + Binance ban breaker + TradFi filter · internal scanner only · /capbt: mechanical approximation of CAP rules, net of costs, 182-day holdout · 2026-12-20"
 # PRINCIPLE: alerts & analysis only — never places exchange orders
 CYCLE_RADAR = 900
 WHALE_MIN_USD = 500000
@@ -322,6 +322,36 @@ class Store:
         self.fname={k:k+".json" for k in KEYS}
         self.remote_ok,self.remote_msg=False,"in-memory"; self._load()
     def _hdr(self): return {"Authorization":f"Bearer {GITHUB_TOKEN}","Accept":"application/vnd.github+json"}
+    def _load_local(self):
+        """Load local state; replay only explicitly backed-up dirty keys over a readable Gist."""
+        if not os.path.exists(self.local_path):
+            return
+        try:
+            with open(self.local_path, encoding="utf-8") as fh:
+                local = json.load(fh)
+            if isinstance(local, dict) and local.get("_ryma_backup") is True:
+                payload = local.get("data", {})
+                dirty = [k for k in local.get("dirty_keys", []) if k in KEYS and k in payload]
+                for k in dirty:
+                    if type(payload[k]) is type(DEFAULTS[k]):
+                        self.data[k] = payload[k]
+                        self.dirty.add(k)
+            elif isinstance(local, dict):
+                # Legacy local-only state is used only when the remote Gist cannot be read.
+                self.data.update({k:v for k,v in local.items() if k in KEYS and type(v) is type(DEFAULTS[k])})
+        except Exception as ex:
+            log.warning("local state load failed: %s", type(ex).__name__)
+
+    def _write_local_backup(self, keys):
+        payload = {k: self.data[k] for k in keys if k in KEYS}
+        backup = {"_ryma_backup": True, "saved_at": now_s(),
+                  "dirty_keys": list(payload), "data": payload}
+        tmp = self.local_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(backup, fh, ensure_ascii=False)
+            fh.flush(); os.fsync(fh.fileno())
+        os.replace(tmp, self.local_path)
+
     def _load(self):
         if GIST_ID and GITHUB_TOKEN:
             try:
@@ -332,15 +362,18 @@ class Store:
                     if not f: continue
                     txt=f.get("content")
                     if f.get("truncated"):
-                        txt=requests.get(f["raw_url"],headers=self._hdr(),timeout=20).text
+                        raw=requests.get(f["raw_url"],headers=self._hdr(),timeout=20)
+                        raw.raise_for_status(); txt=raw.text
                     val=json.loads(txt) if txt and txt.strip() else DEFAULTS[k]
                     if type(val) is type(DEFAULTS[k]): self.data[k]=val
-                self.remote_ok,self.remote_msg=True,"Gist OK"; return
-            except Exception as e: self.remote_msg=f"Gist fail: {str(e)[:60]}"
-        if os.path.exists(self.local_path):
-            try:
-                with open(self.local_path,encoding="utf-8") as fh: self.data.update(json.load(fh))
-            except Exception as _ex: log.debug('ignored: %s', _ex)
+                self.remote_ok,self.remote_msg=True,"Gist read OK"
+                # Recover a previous PATCH failure instead of silently discarding its local changes.
+                self._load_local()
+                return
+            except Exception as e:
+                status=getattr(getattr(e,"response",None),"status_code",None)
+                self.remote_msg=f"Gist read fail{(' HTTP '+str(status)) if status else ''}: {type(e).__name__}"
+        self._load_local()
     def save(self,*keys):
         with self.lock: self.dirty.update(keys)
     def flush(self):
@@ -357,26 +390,39 @@ class Store:
             snap = {k: json.dumps(self.data[k], ensure_ascii=False) for k in keys}
             if not self.remote_ok:
                 try:
-                    with open(self.local_path, "w", encoding="utf-8") as fh:
-                        json.dump(self.data, fh, ensure_ascii=False)
+                    self._write_local_backup(keys)
+                    self.dirty.difference_update(keys)
+                    self.remote_msg = "Gist unavailable; local backup saved (ephemeral on some hosts)"
                 except Exception as e:
-                    self.remote_msg = f"local save fail: {str(e)[:60]}"
-                self.dirty.clear(); return
+                    self.remote_msg = f"local save fail: {type(e).__name__}"
+                return
         try:
             r = requests.patch(f"https://api.github.com/gists/{GIST_ID}",
                                headers=self._hdr(), timeout=25,
                                json={"files":{self.fname[k]:{"content":snap[k]} for k in keys}})
             r.raise_for_status()
-            with self.lock: self.dirty.difference_update(keys)
+            with self.lock:
+                self.dirty.difference_update(keys)
+                # Remove a replay file only after every backed-up key was synced.
+                try:
+                    if os.path.exists(self.local_path):
+                        with open(self.local_path, encoding="utf-8") as fh: local = json.load(fh)
+                        if isinstance(local, dict) and local.get("_ryma_backup") is True:
+                            pending_local = set(local.get("dirty_keys", []))
+                            if pending_local.issubset(set(keys)):
+                                os.remove(self.local_path)
+                except Exception as _ex:
+                    log.debug("local backup cleanup deferred: %s", type(_ex).__name__)
         except Exception as e:
-            self.remote_msg = f"flush fail: {str(e)[:60]}"
-            # Remote write failed: keep a local snapshot so a restart cannot
-            # reload a stale Gist and silently drop everything written since boot.
+            status=getattr(getattr(e,"response",None),"status_code",None)
+            self.remote_msg=f"Gist write fail{(' HTTP '+str(status)) if status else ''}: {type(e).__name__}"
+            # Keep dirty keys until the remote write succeeds; persist a replayable local backup.
             try:
                 with self.lock:
-                    with open(self.local_path, "w", encoding="utf-8") as fh:
-                        json.dump(self.data, fh, ensure_ascii=False)
-            except Exception as _ex: log.debug('local backup failed: %s', _ex)
+                    pending=sorted(self.dirty)
+                    if pending: self._write_local_backup(pending)
+            except Exception as _ex:
+                log.warning("local backup failed: %s", type(_ex).__name__)
     def start_flusher(self,every=20):
         def loop():
             while True:
@@ -1381,7 +1427,7 @@ def explosion_radar(sym):
     except Exception: return None
 
 def pump_radar(sym):
-    """Radar: LONG system side (L_vol_break) with >=3/4 conditions, RVOL>=1.5 and a rising 4H bar (>=2%)."""
+    """Momentum watch: bullish AI-system side, near-confirmed setup, RVOL>=1.5 and a rising 4H bar >=2%; not an early-pump predictor."""
     r=_ai_radar_result(sym,"momentum_opportunity")
     if not r or r["side"]!=1: return None
     try:
@@ -1390,7 +1436,7 @@ def pump_radar(sym):
         d=res["df"]; c4=(float(d["close"].iloc[-1])/float(d["close"].iloc[-2])-1)*100
         c24=(float(d["close"].iloc[-1])/float(d["close"].iloc[-7])-1)*100 if len(d)>7 else 0.0
         if c4<2.0: return None
-        r.update(change_1h=round(c4,2),change_4h=round(c4,2),change_24h=round(c24,2),vol_ratio=round(float(f.get("rvol_4h")),2),missing=_sys_missing(res))
+        r.update(change_4h=round(c4,2),change_24h=round(c24,2),vol_ratio=round(float(f.get("rvol_4h")),2),missing=_sys_missing(res))
         return r
     except Exception: return None
 
@@ -1424,6 +1470,239 @@ def short_radar(sym):
         r["rsi"]=round(float(last["rsi"]),1) if pd.notna(last["rsi"]) else 50.0
         return r
     except Exception: return None
+
+# ===================== RYMA ADMIN SHORT HUNTER (independent, admin-only) =====================
+# Research-first design: 4H bearish regime -> 1H breakdown/failed rally -> 15m execution trigger.
+# Derivatives confirmation is additive (Bybit OI/funding + Binance taker flow), never a hard dependency.
+# This engine only sends analysis alerts to ADMIN_ID. It never creates/executes exchange orders.
+ADMIN_SHORT_HUNTER_DEFAULTS = {
+    "enabled": True, "interval_sec": 900, "max_daily": 5, "min_score": 75,
+    "universe": 45, "last_scan": 0, "day": "", "sent_today": 0,
+    "seen": {}, "last_results": [], "last_error": ""
+}
+
+
+def _admin_short_hunter_state():
+    with store.lock:
+        settings = store.data.setdefault("settings", {})
+        state = settings.setdefault("admin_short_hunter", {})
+        for k, v in ADMIN_SHORT_HUNTER_DEFAULTS.items():
+            if k not in state: state[k] = v.copy() if isinstance(v, (dict, list)) else v
+        return state
+
+
+def _sh_closed_frame(sym, tf, bars, minimum):
+    rows, source = v10_futures_history(sym, tf, bars, minimum_override=minimum)
+    df = _rows_to_df(rows, tf, bars)
+    if len(df) < minimum:
+        raise NoData(f"{sym} {tf}: {len(df)}/{minimum} candles")
+    if not all(k in df for k in ("open", "high", "low", "close", "volume")):
+        raise NoData(f"{sym} {tf}: missing OHLCV")
+    if not np.isfinite(df[["open", "high", "low", "close", "volume"]].to_numpy(dtype=float)).all():
+        raise NoData(f"{sym} {tf}: non-finite OHLCV")
+    return df.reset_index(drop=True), source
+
+
+def _sh_ema(series, n):
+    return series.astype(float).ewm(span=n, adjust=False).mean()
+
+
+def _sh_evaluate_symbol(sym, btc_ret4h=None):
+    """Evaluate one linear USDT-M futures contract using CLOSED 4H/1H/15m candles only."""
+    sym = str(sym).upper()
+    if not re.fullmatch(r"[A-Z0-9]{2,12}", sym) or sym in TREND_SKIP or sym in STABLES or sym in EXCLUDE_TICKERS:
+        return None
+    d4, src4 = _sh_closed_frame(sym, "4h", 230, 205)
+    d1, src1 = _sh_closed_frame(sym, "1h", 100, 60)
+    d15, src15 = _sh_closed_frame(sym, "15m", 100, 60)
+    if min(float(d4["close"].min()), float(d1["close"].min()), float(d15["close"].min())) <= 0:
+        return None
+
+    # 4H market regime
+    c4=d4["close"].astype(float); e50_4=_sh_ema(c4,50); e200_4=_sh_ema(c4,200)
+    p4=float(c4.iloc[-1]); ema50_4=float(e50_4.iloc[-1]); ema200_4=float(e200_4.iloc[-1])
+    ret4=float(p4/c4.iloc[-2]-1.0) if len(c4)>1 else 0.0
+    slope50=float(e50_4.iloc[-1]/e50_4.iloc[-4]-1.0) if len(e50_4)>4 and e50_4.iloc[-4]>0 else 0.0
+    if not (p4 < ema200_4 and ema50_4 < ema200_4):
+        return None  # hard regime gate: do not short against a bullish 4H structure
+    score=22.0
+    reasons=["اتجاه 4H هابط: السعر وEMA50 أسفل EMA200"]
+    if slope50 < 0: score += 5; reasons.append("EMA50 على 4H يميل للهبوط")
+    if ret4 < -0.015: score += 3; reasons.append("زخم 4H سلبي")
+
+    # 1H structure: either a confirmed support break or a failed rally into dynamic resistance.
+    c1=d1["close"].astype(float); o1=d1["open"].astype(float); h1=d1["high"].astype(float); l1=d1["low"].astype(float)
+    e20_1=_sh_ema(c1,20); e50_1=_sh_ema(c1,50)
+    p1=float(c1.iloc[-1]); e20v=float(e20_1.iloc[-1]); e50v=float(e50_1.iloc[-1])
+    prior_low=float(l1.iloc[-21:-1].min())
+    breakdown=p1 < prior_low
+    near_ema50=float(h1.iloc[-4:].max()) >= e50v*0.992
+    red1=float(c1.iloc[-1]) < float(o1.iloc[-1])
+    failed_rally=near_ema50 and red1 and p1 < e20v and e20v < e50v
+    ret1=float(p1/c1.iloc[-5]-1.0) if len(c1)>5 else 0.0
+    momentum_flush=(ret1 <= -0.015 and p1 < e20v and e20v < e50v)
+    if not (breakdown or failed_rally or momentum_flush):
+        return None
+    if p1 < e20v: score += 5; reasons.append("إغلاق 1H أسفل EMA20")
+    if e20v < e50v: score += 5; reasons.append("EMA20 أسفل EMA50 على 1H")
+    if breakdown: score += 13; reasons.append("كسر دعم 20 شمعة على 1H")
+    if failed_rally: score += 11; reasons.append("ارتداد فاشل ورفض قرب مقاومة EMA50")
+    if ret1 < 0: score += 3
+    if momentum_flush and not (breakdown or failed_rally):
+        score += 10; reasons.append("زخم هبوطي قوي على 1H؛ مرشح لتصفية مراكز LONG")
+
+    # 15m trigger: avoid entering after an already-extended dump.
+    c15=d15["close"].astype(float); o15=d15["open"].astype(float); h15=d15["high"].astype(float); l15=d15["low"].astype(float); v15=d15["volume"].astype(float)
+    e20_15=_sh_ema(c15,20); e50_15=_sh_ema(c15,50)
+    tr15=pd.concat([h15-l15,(h15-c15.shift(1)).abs(),(l15-c15.shift(1)).abs()],axis=1).max(axis=1)
+    atr15=float(tr15.ewm(alpha=1/14,adjust=False).mean().iloc[-1])
+    atr1=float(pd.concat([h1-l1,(h1-c1.shift(1)).abs(),(l1-c1.shift(1)).abs()],axis=1).max(axis=1).ewm(alpha=1/14,adjust=False).mean().iloc[-1])
+    p=float(c15.iloc[-1]); e20v15=float(e20_15.iloc[-1]); e50v15=float(e50_15.iloc[-1])
+    candle_range=max(float(h15.iloc[-1]-l15.iloc[-1]),1e-12)
+    body_ratio=abs(float(c15.iloc[-1]-o15.iloc[-1]))/candle_range
+    close_position=(p-float(l15.iloc[-1]))/candle_range
+    volbase=float(v15.iloc[-21:-1].mean()) if len(v15)>21 else 0.0
+    rvol=float(v15.iloc[-1]/volbase) if volbase>0 else 0.0
+    extension=(e20v15-p)/max(atr15,1e-12)
+    if not (p < e20v15 and e20v15 < e50v15 and p < float(o15.iloc[-1])):
+        return None
+    score += 5; reasons.append("تأكيد اتجاه هابط على 15m")
+    if body_ratio >= 0.55: score += 4; reasons.append("شمعة بيع قوية")
+    if close_position <= 0.30: score += 3; reasons.append("إغلاق قرب قاع الشمعة")
+    if rvol >= 1.20: score += 4; reasons.append(f"حجم تداول نسبي مرتفع ({rvol:.2f}x)")
+    if extension <= 1.8: score += 3
+    else: return None  # no chasing an overextended candle
+
+    # Derivatives confirmation is optional: data failure reduces confidence, never fabricates a value.
+    oi=futures_oi_history(sym,"4h",8)
+    funding=futures_funding_rate(sym)
+    taker_buy=futures_taker_flow(sym,300)
+    liquidations=futures_liquidations(sym,80)
+    oi_change=float(oi.get("change_pct")) if oi and oi.get("change_pct") is not None else None
+    if taker_buy is not None:
+        if taker_buy <= 0.46: score += 7; reasons.append(f"ضغط بيع في تنفيذ العقود (Taker Buy {taker_buy:.2f})")
+        elif taker_buy >= 0.55: score -= 7; reasons.append("تدفق الشراء يعاكس الشورت")
+    if oi_change is not None:
+        if oi_change >= 1.0 and ret1 < 0: score += 5; reasons.append(f"ارتفاع OI مع هبوط السعر ({oi_change:+.1f}%)")
+        elif oi_change <= -2.0: score -= 2; reasons.append(f"انخفاض OI ({oi_change:+.1f}%)؛ قد يكون الهبوط تصفية مراكز")
+    long_liq_ratio=None
+    if liquidations:
+        ll=float(liquidations.get("long_liq",0) or 0); slq=float(liquidations.get("short_liq",0) or 0)
+        long_liq_ratio=ll/max(slq,1.0)
+        if ll>0 and long_liq_ratio>=1.5:
+            score += 5; reasons.append("تصفيات LONG أعلى بوضوح من تصفيات SHORT")
+    if funding is not None:
+        if funding >= 0.01: score += 2; reasons.append(f"Funding موجب ({funding:+.3f}%)")
+        elif funding <= -0.03: score -= 4; reasons.append(f"Funding سلبي ومزدحم بالشورت ({funding:+.3f}%)")
+    if momentum_flush and not (breakdown or failed_rally) and not (taker_buy is not None and taker_buy<=0.42) and not (long_liq_ratio is not None and long_liq_ratio>=1.5):
+        return None
+    ret4_coin=ret4
+    if btc_ret4h is not None and ret4_coin < float(btc_ret4h)-0.01:
+        score += 3; reasons.append("أضعف من BTC على 4H")
+
+    score=max(0.0,min(100.0,score))
+    min_score=int(_admin_short_hunter_state().get("min_score",75))
+    if score < min_score: return None
+
+    # Structure-based invalidation: stop above recent 1H swing high with ATR buffer.
+    entry=float(p + 0.05*atr15)
+    swing_high=float(h1.iloc[-9:].max())
+    sl=max(swing_high + 0.15*atr1, entry + 1.10*atr1)
+    risk=sl-entry
+    stop_pct=100.0*risk/max(entry,1e-12)
+    if not (0.30 <= stop_pct <= 2.80): return None
+    rr=(1.0,1.7,2.6,3.8)
+    tps=[entry-risk*x for x in rr]
+    if any(x<=0 for x in tps): return None
+    setup="BREAKDOWN" if breakdown else ("FAILED_RALLY" if failed_rally else "LIQUIDATION_MOMENTUM")
+    return {
+        "sym":sym,"side":"SHORT","setup":setup,"score":round(score,1),"grade":"A" if score>=85 else "A-",
+        "entry_low":round(max(p-0.10*atr15,0),10),"entry_high":round(p+0.25*atr15,10),"entry":round(entry,10),
+        "sl":round(sl,10),"stop_pct":round(stop_pct,2),"tps":[round(x,10) for x in tps],
+        "risk_pct":round(stop_pct,2),"rvol":round(rvol,2),"oi_change":oi_change,"funding":funding,"taker_buy":taker_buy,"long_liq_ratio":long_liq_ratio,
+        "source":" / ".join(dict.fromkeys([str(src4),str(src1),str(src15)])),"reasons":reasons[:10],
+        "created":int(time.time()),"price":round(p,10)
+    }
+
+
+def _admin_short_hunter_scan(force=False):
+    """Return fresh admin-only SHORT alerts. Never sends or executes orders."""
+    if not ADMIN_ID or ADMIN_ID==0: return {"signals":[],"candidates":[],"message":"ADMIN_ID غير مضبوط"}
+    state=_admin_short_hunter_state()
+    if not force and not bool(state.get("enabled",True)):
+        return {"signals":[],"candidates":[],"message":"المحرك متوقف مؤقتاً"}
+    # Liquid USDT-M universe, with the same multi-venue Futures fallback already used by Ryma.
+    try:
+        symbols=trend_universe(int(state.get("universe",45)))
+    except Exception:
+        symbols=top_symbols(int(state.get("universe",45)))
+    symbols=list(dict.fromkeys(str(x).upper() for x in symbols if x))[:60]
+    if not symbols: return {"signals":[],"candidates":[],"message":"تعذر جلب قائمة عقود Futures"}
+    btc_ret=None
+    try:
+        btc,_=_sh_closed_frame("BTC","4h",210,205)
+        bc=btc["close"].astype(float); btc_ret=float(bc.iloc[-1]/bc.iloc[-2]-1.0)
+    except Exception as ex:
+        log.warning("Admin Short Hunter BTC context unavailable: %s",str(ex)[:120])
+    def one(sym):
+        try: return _sh_evaluate_symbol(sym,btc_ret)
+        except Exception as ex:
+            log.debug("Admin Short Hunter %s: %s",sym,str(ex)[:140]); return None
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        found=[x for x in pool.map(one,symbols) if x]
+    found.sort(key=lambda x:(x["score"],x.get("rvol",0)),reverse=True)
+    now=int(time.time()); today=dt.datetime.now(dt.timezone.utc).date().isoformat()
+    send=[]
+    with store.lock:
+        st=store.data.setdefault("settings",{}).setdefault("admin_short_hunter",{})
+        for k,v in ADMIN_SHORT_HUNTER_DEFAULTS.items(): st.setdefault(k,v.copy() if isinstance(v,(dict,list)) else v)
+        if st.get("day")!=today:
+            st["day"]=today; st["sent_today"]=0
+        seen=st.get("seen") if isinstance(st.get("seen"),dict) else {}
+        seen={k:int(v) for k,v in seen.items() if now-int(v)<8*3600}
+        st["seen"]=seen; st["last_scan"]=now; st["last_error"]=""
+        st["last_results"]=[{k:v for k,v in x.items() if k!="reasons"} for x in found[:12]]
+        room=max(0,min(5,int(st.get("max_daily",5))-int(st.get("sent_today",0))))
+        for item in found:
+            sym=item["sym"]
+            if room<=0: break
+            if sym in seen: continue
+            send.append(item); seen[sym]=now; room-=1
+        st["sent_today"]=int(st.get("sent_today",0))+len(send)
+        store.save("settings")
+    return {"signals":send,"candidates":found[:12],"message":f"فُحص {len(symbols)} عقداً؛ ظهرت {len(found)} فرص مؤهلة؛ أُرسلت {len(send)} تنبيهات اليوم."}
+
+
+def _admin_short_hunter_card(x):
+    sym=html.escape(str(x.get("sym","?")))
+    setup={"BREAKDOWN":"كسر دعم","FAILED_RALLY":"ارتداد فاشل","LIQUIDATION_MOMENTUM":"زخم تصفيات LONG"}.get(x.get("setup"),"SHORT")
+    tps=x.get("tps") or []
+    lines=["🔻 <b>RYMA ADMIN SHORT HUNTER</b>",f"<b>#{sym}/USDT · {setup}</b>",
+        f"🏆 التقييم الفني: <b>{x.get('score',0):.0f}/100 ({x.get('grade','—')})</b>",
+        f"📥 منطقة الدخول: <b>{fmt(x.get('entry_low'))} – {fmt(x.get('entry_high'))}</b>",
+        f"🛑 وقف الخسارة: <b>{fmt(x.get('sl'))}</b> ({x.get('stop_pct',0):.2f}%)"]
+    for i,tp in enumerate(tps,1): lines.append(f"🎯 TP{i}: <b>{fmt(tp)}</b>")
+    lines += ["", "<b>أسباب الاختيار:</b>"]+[f"• {html.escape(str(r))}" for r in x.get("reasons",[])[:7]]
+    lines += ["",f"📊 RVOL: {x.get('rvol',0):.2f}x | المصدر: {html.escape(str(x.get('source','Futures')))}",
+        "🔒 تنبيه خاص بالأدمن فقط · لا يوجد تنفيذ آلي · الدرجة ليست احتمال ربح مُعايراً."]
+    return "\n".join(lines)[:3900]
+
+
+async def admin_short_hunter_loop(app):
+    """Private scan cycle: 15m cadence, hard cap 5 fresh alerts/day, admin only."""
+    await asyncio.sleep(120)
+    while True:
+        try:
+            st=_admin_short_hunter_state()
+            if bool(st.get("enabled",True)) and ADMIN_ID:
+                result=await asyncio.to_thread(_admin_short_hunter_scan,False)
+                for item in result.get("signals",[]):
+                    try: await app.bot.send_message(chat_id=ADMIN_ID,text=_admin_short_hunter_card(item),parse_mode=ParseMode.HTML,link_preview_options=NO_PREVIEW)
+                    except Exception as ex: log.warning("Admin Short Hunter notify failed: %s",str(ex)[:120])
+        except asyncio.CancelledError: raise
+        except Exception as ex: log.exception("Admin Short Hunter loop: %s",str(ex)[:160])
+        await asyncio.sleep(900)
+
 
 def alpha_radar(sym):
     """Radar: confirmed LONG (L_vol_break) opportunity on a non-major coin that is also up over 7 days."""
@@ -3049,12 +3328,12 @@ def format_golden_post(g,tier="vip"):
     return "\n".join(lines)
 
 def build_whale_tweet(sym,side,notional,price):
-    side_emoji="🟢 شراء" if side=="buy" else "🔴 بيع"
+    side_emoji="🟢 شراء عدواني (taker)" if side=="buy" else "🔴 بيع عدواني (taker)"
     name,ref=referral_for("binance_fut")
-    text=(f"📢 صفقة كبيرة مرصودة على Binance\n\n"
-          f"💰 صفقة {side_emoji} ضخمة على #{sym}/USDT\n"
+    text=(f"📊 رصد تنفيذ كبير في سجل Binance العام\n\n"
+          f"💰 تنفيذ {side_emoji} على #{sym}/USDT\n"
           f"💵 بقيمة: ${notional:,.0f}\n📊 السعر: {fmt(price)}\n\n"
-          f"⚡️ الصفقات الكبيرة قد تؤثر على السعر\n"
+          f"⚠️ هذه بيانات تنفيذ منشورة ولا تكشف هوية صاحب الصفقة أو تثبت أنه حوت.\n"
           f"🔗 للتداول على المنصة:\n{ref}\n\n👤 Ryma Crypto")
     share_url=f"https://twitter.com/intent/tweet?text={urllib.parse.quote(text)}"
     return text,share_url
@@ -3860,6 +4139,8 @@ def keyboard_admin_menu():
         [_btn("⚡ تشغيل النشر",callback_data="adm:/forcepost"),_btn("🧹 تفريغ الصفقات",callback_data="adm:/clearsignals")],
         [_btn("🛠 وضع الصيانة",callback_data="toggle_maintenance"),_btn(f"🌐 تعدد المنصات: {multi_icon}",callback_data="toggle_multi_exchange")],
         [_btn("💳 بطاقة النيون (يدوي)",callback_data="neon_card_manual")],
+        [_btn("🔻 SHORT HUNTER (فحص الآن)",callback_data="admin_short_hunter:scan"),_btn("📊 حالة محرك الشورت",callback_data="admin_short_hunter:status")],
+        [_btn("⏯ تشغيل/إيقاف محرك الشورت",callback_data="admin_short_hunter:toggle")],
         [_btn("🔥 رادار الضجة",callback_data="hype_radar")],
         [_btn("🖼️ شارت النماذج (يدوي)",callback_data="patterns_chart_manual")],
         [_btn("📤 مشاركة صفقة اجتماعياً",callback_data="adm_args:share")],
@@ -4748,7 +5029,7 @@ async def golden_loop(app):
 _whale_day = {"date": "", "count": 0}
 async def whale_hunter_loop(app):
     await asyncio.sleep(60)
-    log.info("whale_hunter_loop: بدء مراقبة الحيتان")
+    log.info("large_trade_monitor: بدء رصد التنفيذات الكبيرة المنشورة")
     _seen_whales=set()
     while True:
         try:
@@ -4780,11 +5061,11 @@ async def whale_hunter_loop(app):
                             ai=await asyncio.to_thread(get_analysis,s)
                             ai_direction="شراء" if ai["side"]==1 else "بيع"
                             text,share_url=build_whale_tweet(s,side,notional,price)
-                            text += f"\n\n🤖 قرار Ryma AI: {ai_direction} · درجة {ai['grade']}"
+                            text += f"\n\n🧭 ميل نظام Ryma AI: {ai_direction} · درجة {ai['grade']}\n⚠️ رصد صفقة كبيرة منشورة؛ لا يثبت هوية حوت أو مؤسسة."
                             kb=InlineKeyboardMarkup([
                                 [_btn("🚀 انشر على تويتر (X)",url=share_url)],
                                 [_btn("📋 رابط التسجيل فقط",url=REFERRAL_LINKS["binance"][1])]])
-                            await app.bot.send_message(ADMIN_ID,f"🚨 <b>صيد جديد (جاهز للنشر):</b>\n\n{text}",
+                            await app.bot.send_message(ADMIN_ID,f"📊 <b>رصد صفقة كبيرة (جاهزة للمراجعة):</b>\n\n{text}",
                                 parse_mode=ParseMode.HTML,reply_markup=kb,link_preview_options=NO_PREVIEW)
                             _whale_day["count"] += 1
                 except Exception: continue
@@ -5773,16 +6054,18 @@ async def cmd_whales(update,ctx):
     lines=[]
     if rows:
         rows.sort(key=lambda x:-x[2])
-        lines+=["🐋 <b>رادار الصفقات الكبيرة (فوق 5 آلاف دولار)</b>","━━━━━━━━━━━━━━━━",""]
+        lines+=["📊 <b>رصد صفقات كبيرة منشورة في سجل التداول (فوق 5 آلاف دولار)</b>",
+                "<i>حجم الصفقة لا يكشف هوية المتداول أو يثبت دخول حوت.</i>","━━━━━━━━━━━━━━━━",""]
         for s,w,largest,bv,sv in rows[:10]:
             total=bv+sv; buy_pct=(bv/total*100) if total>0 else 0
             direction="🟢 شراء" if buy_pct>55 else ("🔴 بيع" if buy_pct<45 else "⚖️ متذبذب")
-            lines+=[f"🐋 <b>#{s}</b>",f"   🔢 {w} صفقة كبيرة",f"   💰 أكبر صفقة: <b>${largest:,.0f}</b>",
-                    f"   📊 الاتجاه: <b>{direction}</b> ({buy_pct:.0f}%)",f"   🎯 القرار المتوقع: {direction}",""]
+            lines+=[f"📌 <b>#{s}</b>",f"   🔢 {w} صفقة كبيرة مرصودة",
+                    f"   💰 أكبر صفقة: <b>${largest:,.0f}</b>",
+                    f"   📊 توزيع الحجم حسب جهة التنفيذ: <b>{direction}</b> ({buy_pct:.0f}%)",""]
     else:
         fallback_syms=await asyncio.to_thread(top_symbols,5)
-        lines+=["🐋 <b>لا توجد صفقات كبيرة حالياً على Binance</b>","👇 إليك أنشط العملات للمراقبة:",""]
-        for s in fallback_syms: lines.append(f"• #{s} — 🎯 القرار المتوقع: مراقبة")
+        lines+=["📊 <b>لا توجد صفقات كبيرة مرصودة في العينة الحالية</b>","👇 إليك أنشط العملات للمراقبة فقط:",""]
+        for s in fallback_syms: lines.append(f"• #{s} — قائمة متابعة فقط")
     if ETHERSCAN_KEY and ETH_WATCH:
         eth_flows=await asyncio.to_thread(eth_exchange_flows,1)
         if eth_flows: lines+=["","🔷 <b>تدفقات ETH من عناوين البورصات (آخر ساعة):</b>"]+eth_flows
@@ -5934,7 +6217,7 @@ async def cmd_explosions(update,ctx):
     if not rows:
         fallback_syms=await asyncio.to_thread(top_symbols,5)
         lines=["💥 <b>لا توجد انفجارات حالياً (السوق هادئ)</b>","👇 إليك أنشط العملات للمراقبة:",""]
-        for s in fallback_syms: lines.append(f"• #{s} — 🎯 القرار المتوقع: مراقبة")
+        for s in fallback_syms: lines.append(f"• #{s} — متابعة فقط")
         await wait.edit_text("\n".join(lines),parse_mode=ParseMode.HTML,link_preview_options=NO_PREVIEW); return
     rows.sort(key=lambda x:-x[1]["vol_ratio"])
     lines=["💥 رادار الانفجارات:",""]
@@ -5945,20 +6228,22 @@ async def cmd_explosions(update,ctx):
 
 @vip_only
 async def cmd_pump(update,ctx):
-    wait=await update.message.reply_text("🚀 عملات صاعدة...")
+    wait=await update.message.reply_text("🚀 أفحص إعدادات الزخم الصاعد على 4 ساعات...")
     syms=await asyncio.to_thread(top_symbols,40); rows=[]
     for s in syms[:30]:
         r=await asyncio.to_thread(pump_radar,s)
         if r: rows.append((s,r))
     if not rows:
         fallback_syms=await asyncio.to_thread(top_symbols,5)
-        lines=["🚀 <b>لا توجد عملات صاعدة حالياً (السوق هادئ)</b>","👇 إليك أنشط العملات للمراقبة:",""]
-        for s in fallback_syms: lines.append(f"• #{s} — 🎯 القرار المتوقع: مراقبة")
+        lines=["🚀 <b>لا توجد إعدادات زخم صاعد مستوفية للشروط حالياً</b>","👇 هذه العملات للمتابعة فقط:",""]
+        for s in fallback_syms: lines.append(f"• #{s} — متابعة فقط")
         await wait.edit_text("\n".join(lines),parse_mode=ParseMode.HTML,link_preview_options=NO_PREVIEW); return
-    rows.sort(key=lambda x:-x[1]["change_1h"])
-    lines=["🚀 عملات في صعود:",""]
+    rows.sort(key=lambda x:-x[1]["change_4h"])
+    lines=["🚀 <b>رادار الزخم الصاعد (إعداد فني على 4 ساعات)</b>",
+           "<i>مراقبة زخم وليست توقعاً مؤكداً لضخ أو إشارة دخول مستقلة.</i>",""]
     for s,r in rows[:10]:
-        lines+=[f"🚀 #{s}: 1س {r['change_1h']:+.2f}% | 4س {r['change_4h']:+.2f}%",f"   🎯 القرار المتوقع: 🟢 شراء"]
+        lines+=[f"🚀 #{s}: تغير 4س {r['change_4h']:+.2f}% | 24س {r['change_24h']:+.2f}% | RVOL x{r['vol_ratio']:.2f}",
+                f"   🧭 ميل النظام: 🟢 صاعد · درجة {r['grade']}"]
     await wait.edit_text("\n".join(lines),link_preview_options=NO_PREVIEW)
 
 @vip_only
@@ -6038,7 +6323,7 @@ async def cmd_shorts_radar(update,ctx):
     if not rows:
         fallback_syms=await asyncio.to_thread(top_symbols,5)
         lines=["🔻 <b>لا توجد فرص شورت حالياً (السوق يميل للصعود)</b>","👇 إليك أنشط العملات للمراقبة:",""]
-        for s in fallback_syms: lines.append(f"• #{s} — 🎯 القرار المتوقع: مراقبة")
+        for s in fallback_syms: lines.append(f"• #{s} — متابعة فقط")
         await wait.edit_text("\n".join(lines),parse_mode=ParseMode.HTML,link_preview_options=NO_PREVIEW); return
     lines=["🔻 رادار الشورت:",""]
     for s,r in rows[:10]:
@@ -6605,7 +6890,7 @@ async def cmd_smartmoney(update,ctx):
     wait=await update.message.reply_text(f"⏳ أفحص تدفقات {sym}...")
     data=await asyncio.to_thread(smart_money_snapshot,sym)
     lines=[f"🧭 رادار التدفقات: {sym}",f"النتيجة: {data['bias']} ({data['score']:+d})",
-           f"المصادر المتاحة: {data['available']}/6"]
+           f"مؤشرات التدفق المتاحة: {data['available']}/2"]
     lines += ["• "+x for x in data.get("notes",[])]
     lines += ["", "⚠️ "+data["warning"]]
     await wait.edit_text("\n".join(lines)[:3900])
@@ -7220,6 +7505,51 @@ async def cmd_delist(update,ctx):
     except Exception as e: await wait.edit_text(f"⚠️ {str(e)[:150]}")
 
 @admin_only
+# ---- سياق فقط (لا يدخل في قرار النشر ولا يغيّر أي إشارة): شذوذ الحجم + التمويل + الفائدة المفتوحة ----
+def _context_metrics(sym):
+    out={"sym":sym}
+    try:
+        df=v10_futures_history(sym,"1h",bars=168)
+        if len(df)>=50:
+            base=df["volume"].iloc[-73:-1].astype(float)
+            med=float(base.median())
+            out["rvol"]=round(float(df["volume"].iloc[-1])/med,2) if med>0 else None
+        if len(df)>=26:
+            out["price_chg_24h"]=round(100*(float(df["close"].iloc[-1])/float(df["close"].iloc[-25])-1),2)
+    except Exception as e:
+        out["candle_err"]=str(e)[:80]
+    try:
+        ex=_ccxt_cls("okx")({"enableRateLimit":True,"timeout":10000})
+        fs=f"{sym}/USDT:USDT"
+        try:
+            fr=ex.fetch_funding_rate(fs)
+            out["funding_pct"]=round(100*float(fr.get("fundingRate") or 0),4)
+        except Exception as e: out["funding_err"]=str(e)[:60]
+        try:
+            oi=ex.fetch_open_interest(fs)
+            out["oi"]=float(oi.get("openInterestAmount") or oi.get("openInterest") or 0)
+        except Exception as e: out["oi_err"]=str(e)[:60]
+    except Exception as e:
+        out["ex_err"]=str(e)[:80]
+    return out
+
+@admin_only
+async def cmd_context(update,ctx):
+    if not ctx.args: await update.message.reply_text("مثال: /context BTC"); return
+    sym=clean_symbol(ctx.args[0])
+    m=await asyncio.to_thread(_context_metrics,sym)
+    def f(k,tpl):
+        v=m.get(k)
+        return tpl.format(v) if v is not None else "غير متاح"
+    lines=[f"🧭 سياق {sym}/USDT (للمعلومة فقط، لا يغيّر قرار النشر)",
+           f"• شذوذ الحجم (آخر ساعة مقابل 3 أيام): {f('rvol','×{}')}",
+           f"• تغيّر السعر 24 ساعة: {f('price_chg_24h','{}%')}",
+           f"• التمويل الحالي (OKX): {f('funding_pct','{}%')}",
+           f"• الفائدة المفتوحة (OI): {f('oi','{:,.0f}')}"]
+    errs=[m[k] for k in ("candle_err","funding_err","oi_err","ex_err") if m.get(k)]
+    if errs: lines.append("⚠️ بيانات ناقصة: "+" | ".join(errs))
+    await update.message.reply_text("\n".join(lines),link_preview_options=NO_PREVIEW)
+
 async def cmd_price(update,ctx):
     if not ctx.args: await update.message.reply_text("مثال: /price BTC"); return
     sym=clean_symbol(ctx.args[0]); prices=await asyncio.to_thread(all_prices,sym)
@@ -7390,6 +7720,42 @@ async def cb_handler(update,ctx):
     q=update.callback_query
     try: await q.answer()
     except Exception as _ex: log.debug('ignored: %s', _ex)
+    if q.data.startswith("admin_short_hunter:"):
+        if q.from_user.id != ADMIN_ID or not ADMIN_ID:
+            await q.message.reply_text("⛔ هذا المحرك خاص بالأدمن فقط."); return
+        action=q.data.split(":",1)[1]
+        if action=="toggle":
+            with store.lock:
+                st=store.data.setdefault("settings",{}).setdefault("admin_short_hunter",{})
+                for k,v in ADMIN_SHORT_HUNTER_DEFAULTS.items(): st.setdefault(k,v.copy() if isinstance(v,(dict,list)) else v)
+                st["enabled"]=not bool(st.get("enabled",True)); enabled=st["enabled"]
+                store.save("settings")
+            await q.message.reply_text("✅ محرك SHORT HUNTER يعمل تلقائياً كل 15 دقيقة." if enabled else "⏸ تم إيقاف الفحص التلقائي. يمكنك تشغيل فحص يدوي لاحقاً.")
+            try: await q.message.edit_reply_markup(reply_markup=keyboard_admin_menu())
+            except Exception as _ex: log.debug('ignored: %s', _ex)
+            return
+        if action=="status":
+            st=_admin_short_hunter_state(); day=dt.datetime.now(dt.timezone.utc).date().isoformat()
+            sent=int(st.get("sent_today",0)) if st.get("day")==day else 0
+            last=int(st.get("last_scan",0) or 0)
+            last_txt=dt.datetime.fromtimestamp(last,dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC") if last else "لم يبدأ بعد"
+            await q.message.reply_text("🔻 <b>RYMA ADMIN SHORT HUNTER</b>\n"
+                f"الحالة: {'🟢 يعمل' if st.get('enabled',True) else '⏸ متوقف'}\n"
+                f"آخر فحص: {last_txt}\nالتنبيهات اليوم: {sent}/5\n"
+                f"الحد الأدنى للتقييم: {int(st.get('min_score',75))}/100\n"
+                "الإطار: 4H اتجاه · 1H بنية · 15m دخول\nالتنفيذ الآلي: معطّل",parse_mode=ParseMode.HTML)
+            return
+        if action=="scan":
+            wait=await q.message.reply_text("🔍 جارٍ فحص عقود USDT-M متعددة المنصات... قد يستغرق عدة دقائق.")
+            try:
+                result=await asyncio.to_thread(_admin_short_hunter_scan,True)
+                for item in result.get("signals",[]):
+                    await q.message.reply_text(_admin_short_hunter_card(item),parse_mode=ParseMode.HTML,link_preview_options=NO_PREVIEW)
+                await wait.edit_text(result.get("message","اكتمل الفحص."))
+            except Exception as ex:
+                log.exception("Admin Short Hunter manual scan")
+                await wait.edit_text(f"⚠️ تعذر إكمال الفحص: {html.escape(str(ex)[:220])}",parse_mode=ParseMode.HTML)
+            return
     if q.data == "hype_radar":
         if q.from_user.id != ADMIN_ID:
             await q.message.reply_text("⛔ للأدمن فقط"); return
@@ -8245,7 +8611,7 @@ async def post_init(app):
         asyncio.create_task(whale_hunter_loop(app)),
         asyncio.create_task(weekly_report_loop(app)),asyncio.create_task(trial_notice_loop(app)),
         asyncio.create_task(morning_brief_loop(app)),
-        asyncio.create_task(shadow_loop(app))]
+        asyncio.create_task(shadow_loop(app)),asyncio.create_task(admin_short_hunter_loop(app))]
     log.info("version %s",BOT_VERSION)
     log.info("Ryma SYS Long/Short | max_open=%d | golden=%ds | engine=%s/%s | multi=%s | points=%d→VIP%d | ATR stop + trailing",
              MAX_OPEN,CYCLE_GOLDEN,RYMA_AI_PROVIDER,RYMA_AI_MODEL,is_multi_exchange(),
@@ -8256,34 +8622,6 @@ async def post_shutdown(app):
     try: store.flush()
     except Exception as _ex: log.debug('ignored: %s', _ex)
 
-EXPORT15M_COINS=["BTC","ETH","SOL","XRP","DOGE","ADA","AVAX","LINK","LTC","BNB"]
-
-@admin_only
-async def cmd_export15m(update,ctx):
-    "/export15m [bars] — ADMIN ONLY, READ-ONLY: sends 15m futures candles as CSV files for the research test. Does not change trading or publishing."
-    try: bars=min(max(int(ctx.args[0]),200),20000) if ctx.args else 8000
-    except (ValueError,TypeError): bars=8000
-    chat=update.effective_chat.id
-    await update.message.reply_text(f"⏳ جاري تحميل شموع 15 دقيقة ({bars} شمعة) لـ {len(EXPORT15M_COINS)} عملات...")
-    ok=[]; fail=[]
-    for coin in EXPORT15M_COINS:
-        try:
-            sym=clean_symbol(coin)
-            rows,src=await asyncio.to_thread(v10_futures_history,sym,"15m",bars,None,None,False)
-            if not rows: raise NoData("no rows")
-            df=pd.DataFrame(rows,columns=["t","open","high","low","close","volume"]).drop_duplicates("t").sort_values("t")
-            buf=io.BytesIO(df.to_csv(index=False).encode("utf-8"))
-            buf.name=f"{coin}_15m.csv"
-            await ctx.bot.send_document(chat,document=buf,filename=buf.name,
-                caption=f"{coin} · {len(df)} شمعة · {src}",read_timeout=120,write_timeout=120,connect_timeout=30)
-            ok.append(f"{coin}:{len(df)}")
-        except Exception as ex:
-            fail.append(f"{coin}: {type(ex).__name__}: {str(ex)[:120]}")
-    msg="✅ تم: "+(" · ".join(ok) or "لا شي")
-    if fail: msg+="\n⚠️ فشل:\n"+"\n".join(fail)
-    await update.message.reply_text(msg[:3900])
-
-
 def main():
     if not BOT_TOKEN: raise SystemExit("BOT_TOKEN not set")
     store.start_flusher()
@@ -8292,12 +8630,12 @@ def main():
          .get_updates_request(HTTPXRequest(connection_pool_size=2,connect_timeout=20,read_timeout=60,write_timeout=40,pool_timeout=30))
          .post_init(post_init).post_shutdown(post_shutdown).build())
     handlers=[
-        ("version",cmd_version),("export15m",cmd_export15m),("start",cmd_start),("help",cmd_help),("myid",cmd_myid),("vip",cmd_vip),
+        ("version",cmd_version),("start",cmd_start),("help",cmd_help),("myid",cmd_myid),("vip",cmd_vip),
         ("menu",cmd_menu),("daily",cmd_daily),("cross",cmd_cross),("predict",cmd_predict),
         ("forcepost",cmd_forcepost),("clearsignals",cmd_clearsignals),("diag",cmd_diag),("source",cmd_source),
         ("smartcleanup",cmd_smartcleanup),("debug",cmd_debug),("health",cmd_health),("regime",cmd_regime),("smartmoney",cmd_smartmoney),("active",cmd_active),
         ("post",cmd_post),("bt",cmd_bt),("bt2h",cmd_bt2h),("bt2hbatch",cmd_bt2hbatch),("mood",cmd_mood),("capbt",cmd_capbt),("backtest",cmd_bt),("btv10",cmd_bt),("btx",cmd_btx),("btcmp",cmd_btcmp),("perf",cmd_perf),("btopt",cmd_btopt),("v10set",cmd_v10set),("v10show",cmd_v10show),("bt50",cmd_bt50),
-        ("scan",cmd_scan),("short",cmd_short),("delist",cmd_delist),("price",cmd_price),
+        ("scan",cmd_scan),("short",cmd_short),("delist",cmd_delist),("price",cmd_price),("context",cmd_context),
         ("users",cmd_users),("testchannels",cmd_testchannels),("stats",cmd_stats),
         ("history",cmd_history),("dashboard",cmd_dashboard),
         ("addvip",cmd_addvip),("removevip",cmd_removevip),("viplist",cmd_viplist),
