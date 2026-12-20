@@ -85,7 +85,7 @@ RYMA_AI_DECISION_CACHE_TTL = max(300, _int("RYMA_AI_DECISION_CACHE_TTL", 21600))
 RYMA_CVD_TRADES = max(100, min(1000, _int("RYMA_CVD_TRADES", 500)))
 MAINTENANCE = _e("MAINTENANCE", "0") == "1"
 BRAND = "💎 Ryma Crypto 💎"
-BOT_VERSION = "Ryma Crypto RC8.9.6-FIX5 + ADMIN SHORT HUNTER · +/context (سياق فقط) · Telegram connection pool + 150-coin scan · live-forming-4H + Binance ban breaker + TradFi filter · internal scanner only · /capbt: mechanical approximation of CAP rules, net of costs, 182-day holdout · 2026-12-20"
+BOT_VERSION = "Ryma Crypto RC8.9.6-FIX7 (FINAL) + ADMIN SHORT HUNTER hardened · +/context (سياق فقط) · Telegram connection pool + 150-coin scan · live-forming-4H + Binance ban breaker + TradFi filter · internal scanner only · /capbt: mechanical approximation of CAP rules, net of costs, 182-day holdout · 2026-12-20"
 # PRINCIPLE: alerts & analysis only — never places exchange orders
 CYCLE_RADAR = 900
 WHALE_MIN_USD = 500000
@@ -136,6 +136,9 @@ TRADFI_PLAIN = {"NVIDIA","TESLA","APPLE","SPY","QQQ","SILVER","GOLD","SOXL","SOX
                 "ANTHROPIC","OPENAI","SPACEX","SPCX","PLTR","HOOD","AVGO","MSFT","GOOGL","AMZN",
                 "NFLX","META","NVDA","TSLA","AAPL","MSTR","COIN","CRCL"}
 EXCLUDE_TICKERS |= TRADFI_PLAIN
+# Owner-approved exclusions (list 1 + list 2): stock / ETF / commodity-like names that leaked into the universe.
+EXCLUDE_TICKERS |= {"SKHYNIX","SKHY","SKHYNIXSTOCK","MUSTOCK","TSM","NANYA","MVLL","AXTI","GPRO","BMNR",
+                    "ARQQ","ANT","KORU","NATGAS","SILVER","QNTX","QNTSTOCK","CBRS","RE","BBX"}
 
 REFERRAL_LINKS = {
     "binance": ("Binance","https://www.binance.com/register?ref=WELCOMBAKC"),
@@ -1051,9 +1054,11 @@ def futures_long_short_ratio(sym,period="4h",limit=10):
     return None
 
 def futures_taker_flow(sym,limit=500):
+    if _binance_skip(): return None   # Binance paused by the ban breaker: never hit it during a ban
     try:
         r=requests.get(f"{BINANCE_FAPI_BASE}/fapi/v1/aggTrades",params={"symbol":f"{sym}USDT","limit":limit},timeout=8)
-        if r.status_code!=200: return None
+        if r.status_code!=200:
+            _binance_trip(r.status_code, r.text); return None
         buy=sell=0.0
         for t in r.json():
             q=float(t.get("q",0))
@@ -1065,9 +1070,11 @@ def futures_taker_flow(sym,limit=500):
     except Exception: return None
 
 def futures_liquidations(sym,limit=100):
+    if _binance_skip(): return None
     try:
         r=requests.get(f"{BINANCE_FAPI_BASE}/fapi/v1/allForceOrders",params={"symbol":f"{sym}USDT","limit":limit},timeout=8)
-        if r.status_code!=200: return None
+        if r.status_code!=200:
+            _binance_trip(r.status_code, r.text); return None
         longs=shorts=0.0
         for o in r.json():
             notional=float(o.get("price",0))*float(o.get("origQty",0))
@@ -1075,6 +1082,23 @@ def futures_liquidations(sym,limit=100):
             else: shorts+=notional
         return dict(long_liq=longs,short_liq=shorts)
     except Exception: return None
+
+_SH_OKX=[None]
+def _sh_okx_derivs(sym):
+    """Funding + OI change from OKX (ccxt). Missing data -> None; never fabricated."""
+    out={"funding":None,"oi_change":None}
+    try:
+        if _SH_OKX[0] is None: _SH_OKX[0]=_ccxt_cls("okx")({"enableRateLimit":True,"timeout":10000})
+        ex=_SH_OKX[0]; fs=f"{sym}/USDT:USDT"
+        try: out["funding"]=round(100*float(ex.fetch_funding_rate(fs).get("fundingRate") or 0),4)
+        except Exception as _ex: log.debug("hunter funding %s: %s",sym,str(_ex)[:80])
+        try:
+            h=ex.fetch_open_interest_history(fs,"4h",limit=8) or []
+            vals=[float(x.get("openInterestAmount") or 0) for x in h if float(x.get("openInterestAmount") or 0)>0]
+            if len(vals)>=3: out["oi_change"]=round((vals[-1]/vals[0]-1)*100,2)
+        except Exception as _ex: log.debug("hunter OI %s: %s",sym,str(_ex)[:80])
+    except Exception as _ex: log.debug("hunter OKX %s: %s",sym,str(_ex)[:80])
+    return out
 
 _derivatives_snapshot_cache={}
 _derivatives_snapshot_lock=threading.RLock()
@@ -1473,7 +1497,8 @@ def short_radar(sym):
 
 # ===================== RYMA ADMIN SHORT HUNTER (independent, admin-only) =====================
 # Research-first design: 4H bearish regime -> 1H breakdown/failed rally -> 15m execution trigger.
-# Derivatives confirmation is additive (Bybit OI/funding + Binance taker flow), never a hard dependency.
+# Derivatives: OKX funding/OI (additive). Binance taker flow/liquidations are optional and skipped during bans.
+# Momentum-only setups (no breakdown, no failed rally) REQUIRE a taker-flow or liquidation confirmation.
 # This engine only sends analysis alerts to ADMIN_ID. It never creates/executes exchange orders.
 ADMIN_SHORT_HUNTER_DEFAULTS = {
     "enabled": True, "interval_sec": 900, "max_daily": 5, "min_score": 75,
@@ -1574,11 +1599,11 @@ def _sh_evaluate_symbol(sym, btc_ret4h=None):
     else: return None  # no chasing an overextended candle
 
     # Derivatives confirmation is optional: data failure reduces confidence, never fabricates a value.
-    oi=futures_oi_history(sym,"4h",8)
-    funding=futures_funding_rate(sym)
-    taker_buy=futures_taker_flow(sym,300)
-    liquidations=futures_liquidations(sym,80)
-    oi_change=float(oi.get("change_pct")) if oi and oi.get("change_pct") is not None else None
+    okx_d=_sh_okx_derivs(sym)
+    funding=okx_d.get("funding")
+    taker_buy=futures_taker_flow(sym,300)          # Binance: skipped automatically while banned
+    liquidations=futures_liquidations(sym,80)      # Binance: skipped automatically while banned
+    oi_change=okx_d.get("oi_change")
     if taker_buy is not None:
         if taker_buy <= 0.46: score += 7; reasons.append(f"ضغط بيع في تنفيذ العقود (Taker Buy {taker_buy:.2f})")
         elif taker_buy >= 0.55: score -= 7; reasons.append("تدفق الشراء يعاكس الشورت")
@@ -1595,7 +1620,7 @@ def _sh_evaluate_symbol(sym, btc_ret4h=None):
         if funding >= 0.01: score += 2; reasons.append(f"Funding موجب ({funding:+.3f}%)")
         elif funding <= -0.03: score -= 4; reasons.append(f"Funding سلبي ومزدحم بالشورت ({funding:+.3f}%)")
     if momentum_flush and not (breakdown or failed_rally) and not (taker_buy is not None and taker_buy<=0.42) and not (long_liq_ratio is not None and long_liq_ratio>=1.5):
-        return None
+        return None  # momentum-only setup without taker/liquidation confirmation: rejected by design
     ret4_coin=ret4
     if btc_ret4h is not None and ret4_coin < float(btc_ret4h)-0.01:
         score += 3; reasons.append("أضعف من BTC على 4H")
@@ -1636,7 +1661,7 @@ def _admin_short_hunter_scan(force=False):
         symbols=trend_universe(int(state.get("universe",45)))
     except Exception:
         symbols=top_symbols(int(state.get("universe",45)))
-    symbols=list(dict.fromkeys(str(x).upper() for x in symbols if x))[:60]
+    symbols=list(dict.fromkeys(str(x).upper() for x in symbols if x))[:max(10,min(int(state.get("universe",45)),60))]
     if not symbols: return {"signals":[],"candidates":[],"message":"تعذر جلب قائمة عقود Futures"}
     btc_ret=None
     try:
@@ -1651,6 +1676,8 @@ def _admin_short_hunter_scan(force=False):
     with ThreadPoolExecutor(max_workers=3) as pool:
         found=[x for x in pool.map(one,symbols) if x]
     found.sort(key=lambda x:(x["score"],x.get("rvol",0)),reverse=True)
+    if force:   # manual review: show up to 5, never counted against the automatic daily cap
+        return {"signals":found[:5],"candidates":found[:12],"message":f"فُحص {len(symbols)} عقداً؛ ظهرت {len(found)} فرص مؤهلة (الفحص اليدوي لا يُحتسب من الحد اليومي)."}
     now=int(time.time()); today=dt.datetime.now(dt.timezone.utc).date().isoformat()
     send=[]
     with store.lock:
@@ -1701,7 +1728,9 @@ async def admin_short_hunter_loop(app):
                     except Exception as ex: log.warning("Admin Short Hunter notify failed: %s",str(ex)[:120])
         except asyncio.CancelledError: raise
         except Exception as ex: log.exception("Admin Short Hunter loop: %s",str(ex)[:160])
-        await asyncio.sleep(900)
+        try: await asyncio.sleep(max(300,int(_admin_short_hunter_state().get("interval_sec",900))))
+        except asyncio.CancelledError: raise
+        except Exception: await asyncio.sleep(900)
 
 
 def alpha_radar(sym):
@@ -4098,8 +4127,8 @@ def keyboard_vip_menu():
         [_btn("🔮 التنبؤ بالانفجارات",callback_data="vip_cmd:/predict")],
         [_btn("🐋 رادار الصفقات الكبيرة",callback_data="vip_cmd:/whales")],
         [_btn("💥 رادار الانفجارات",callback_data="vip_cmd:/explosions")],
-        [_btn("🚀 عملات صاعدة",callback_data="vip_cmd:/pump")],
-        [_btn("📉 رادار القيعان الذكي",callback_data="vip_cmd:/bottom")],
+        [_btn("🚀 عملات صاعدة",style="success",callback_data="vip_cmd:/pump")],
+        [_btn("📉 رادار القيعان الذكي",style="danger",callback_data="vip_cmd:/bottom")],
         [_btn("🌱 فرص السبوت (1–2 شهر)",callback_data="vip_cmd:/spot")],
         [_btn("🔻 رادار فرص الشورت",callback_data="vip_cmd:/shortsradar")],
         [_btn("⭐ رادار Alpha الأسبوعي",callback_data="vip_cmd:/alpha")],
@@ -4139,8 +4168,8 @@ def keyboard_admin_menu():
         [_btn("⚡ تشغيل النشر",callback_data="adm:/forcepost"),_btn("🧹 تفريغ الصفقات",callback_data="adm:/clearsignals")],
         [_btn("🛠 وضع الصيانة",callback_data="toggle_maintenance"),_btn(f"🌐 تعدد المنصات: {multi_icon}",callback_data="toggle_multi_exchange")],
         [_btn("💳 بطاقة النيون (يدوي)",callback_data="neon_card_manual")],
-        [_btn("🔻 SHORT HUNTER (فحص الآن)",callback_data="admin_short_hunter:scan"),_btn("📊 حالة محرك الشورت",callback_data="admin_short_hunter:status")],
-        [_btn("⏯ تشغيل/إيقاف محرك الشورت",callback_data="admin_short_hunter:toggle")],
+        [_btn("🔻 SHORT HUNTER (فحص الآن)",style="success",callback_data="admin_short_hunter:scan"),_btn("📊 حالة محرك الشورت",style="success",callback_data="admin_short_hunter:status")],
+        [_btn("⏯ تشغيل/إيقاف محرك الشورت",style="success",callback_data="admin_short_hunter:toggle")],
         [_btn("🔥 رادار الضجة",callback_data="hype_radar")],
         [_btn("🖼️ شارت النماذج (يدوي)",callback_data="patterns_chart_manual")],
         [_btn("📤 مشاركة صفقة اجتماعياً",callback_data="adm_args:share")],
@@ -4149,8 +4178,8 @@ def keyboard_admin_menu():
         [_btn("🤖 مسح AI للسوق",callback_data="adm:/cross"),_btn("🔍 تشخيص",callback_data="adm:/debug")],
         [_btn("📊 فحص السوق",callback_data="adm:/scan"),_btn("🔻 فرص شورت",callback_data="adm:/short")],
         [_btn("🔮 التنبؤ",callback_data="adm:/predict"),_btn("🐋 الحيتان",callback_data="adm:/whales")],
-        [_btn("💥 الانفجارات",callback_data="adm:/explosions"),_btn("🚀 الصعود",callback_data="adm:/pump")],
-        [_btn("📉 القيعان",callback_data="adm:/bottom"),_btn("🌱 فرص السبوت",callback_data="adm:/spot")],
+        [_btn("💥 الانفجارات",callback_data="adm:/explosions"),_btn("🚀 الصعود",style="success",callback_data="adm:/pump")],
+        [_btn("📉 القيعان",style="danger",callback_data="adm:/bottom"),_btn("🌱 فرص السبوت",callback_data="adm:/spot")],
         [_btn("🔻 شورت رادار",callback_data="adm:/shortsradar"),_btn("📋 خطة DCA/Grid",callback_data="adm:/plan")],
         [_btn("⭐ Alpha",callback_data="adm:/alpha"),_btn("🚀 رادار النخبة (Alpha Pro)",callback_data="adm:/alpha_v2")],
         [_btn("🕯️ فحص النماذج (تلقائي)",callback_data="adm:/patterns"),_btn("🧪 Backtest",callback_data="adm:/bt")],
