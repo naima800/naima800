@@ -114,10 +114,13 @@ def _btn(text, style=None, **kw):
         t = "🔵 " + t
     elif style == "danger" and not t.startswith(("❌", "🔴")):
         t = "🔴 " + t
-    try:
-        return InlineKeyboardButton(t, style=style, **kw) if style else InlineKeyboardButton(t, **kw)
-    except TypeError:
+    if not style:
         return InlineKeyboardButton(t, **kw)
+    try:
+        return InlineKeyboardButton(t, style=style, **kw)
+    except TypeError:
+        # Older python-telegram-bot: pass the Bot API 'style' field through api_kwargs so the colour still reaches Telegram.
+        return InlineKeyboardButton(t, api_kwargs={"style": style}, **kw)
 
 EXCLUDE_TICKERS = {"MU","SPCX","SNXX","SOXS","CL","TSLA","AAPL","NVDA","META","GOOG","AMZN","MSFT","NFLX","AMD","INTC","BABA","COIN","MSTR","GME","AMC"}
 
